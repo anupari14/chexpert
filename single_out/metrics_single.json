@@ -1,0 +1,12 @@
+{
+  "image": "covid-19-pneumonia-58-prior.jpg",
+  "label": "Edema",
+  "probability": 0.648586094379425,
+  "cam_png": "single_out/covid-19-pneumonia-58-prior.jpg.__Edema.cam.png",
+  "dice_cam_vs_gt": null,
+  "iou_cam_vs_gt": null,
+  "point_hit_exact": null,
+  "point_hit_in_gt_mask": null,
+  "chexseg_dice_vs_gt": null,
+  "chexseg_iou_vs_gt": null
+}

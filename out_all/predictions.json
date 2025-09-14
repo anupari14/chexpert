@@ -1,0 +1,74 @@
+[
+  {
+    "label": "Atelectasis",
+    "prob": 0.6819392442703247
+  },
+  {
+    "label": "Lung Opacity",
+    "prob": 0.6719202995300293
+  },
+  {
+    "label": "Edema",
+    "prob": 0.648586094379425
+  },
+  {
+    "label": "Fracture",
+    "prob": 0.6458107829093933
+  },
+  {
+    "label": "Pneumonia",
+    "prob": 0.6322532892227173
+  },
+  {
+    "label": "Lung Lesion",
+    "prob": 0.6297720670700073
+  },
+  {
+    "label": "Effusion",
+    "prob": 0.627629280090332
+  },
+  {
+    "label": "Consolidation",
+    "prob": 0.6255568861961365
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "NoLabel",
+    "prob": 0.622459352016449
+  },
+  {
+    "label": "Enlarged Cardiomediastinum",
+    "prob": 0.5682738423347473
+  },
+  {
+    "label": "Cardiomegaly",
+    "prob": 0.5656212568283081
+  },
+  {
+    "label": "Pneumothorax",
+    "prob": 0.5225613713264465
+  }
+]

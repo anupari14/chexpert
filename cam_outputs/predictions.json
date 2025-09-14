@@ -1,0 +1,14 @@
+{
+  "Atelectasis": 0.7626979351043701,
+  "Consolidation": 0.5132023692131042,
+  "": 0.5,
+  "Pneumothorax": 0.09030675888061523,
+  "Edema": 0.6128299236297607,
+  "Effusion": 0.5220598578453064,
+  "Pneumonia": 0.5418955683708191,
+  "Cardiomegaly": 0.2640078365802765,
+  "Lung Lesion": 0.5312390923500061,
+  "Fracture": 0.600675106048584,
+  "Lung Opacity": 0.7168833017349243,
+  "Enlarged Cardiomediastinum": 0.2748118042945862
+}

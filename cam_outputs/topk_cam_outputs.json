@@ -1,0 +1,20 @@
+[
+  {
+    "rank": 1,
+    "label": "Atelectasis",
+    "score": 0.7626979351043701,
+    "cam_png": "cam_outputs/cam_1_Atelectasis.png"
+  },
+  {
+    "rank": 2,
+    "label": "Lung Opacity",
+    "score": 0.7168833017349243,
+    "cam_png": "cam_outputs/cam_2_Lung_Opacity.png"
+  },
+  {
+    "rank": 3,
+    "label": "Edema",
+    "score": 0.6128299236297607,
+    "cam_png": "cam_outputs/cam_3_Edema.png"
+  }
+]
