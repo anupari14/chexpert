@@ -1,7 +1,13 @@
-# test_chexlocalize_chexseg_single.py
-# Run: python3 test_chexlocalize_chexseg_single.py
+# test_chexlocalize_chexseg_all_labels.py
+# Run: python3 test_chexlocalize_chexseg_all_labels.py
+# Requires: torch, torchvision, torchcam, torchxrayvision, Pillow, numpy
+#
+# Change log:
+# - FIX: Use retain_graph=True for all but the last class when calling GradCAM,
+#        so we can backprop multiple times through the same graph.
+# - Removed cam_extractor.clear_hooks() since some TorchCAM versions don't have it.
 
-import os, json
+import os, json, csv
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -11,19 +17,28 @@ import torchvision
 import torchxrayvision as xrv
 from torchcam.methods import GradCAM
 
+# ========= HARD-CODED PATHS / OPTIONS =========
+IMG_PATH = "covid-19-pneumonia-58-prior.jpg"  # <-- set this (single image)
+OUT_DIR  = "all_labels_out"
 
-# ========= HARD-CODED PATHS FOR QUICK TEST =========
-IMG_PATH = "covid-19-pneumonia-58-prior.jpg"      # <-- set this
-LABEL    = "Edema"                  # any from model.pathologies; or set to None to auto top-1
-GT_MASK_PATH = None                       # e.g., "path/to/gt_mask.png" (CheXlocalize). Leave None to skip
-POINT_XY = None                           # e.g., (742, 512) if you have a CheXlocalize point; else None
-CHEXSEG_MASK_PATH = None                  # e.g., "path/to/chexseg_pred_mask.png" to evaluate CheXseg; else None
-OUT_DIR = "single_out"
+# Optional supervision (per-label). Leave as None if not available.
+# If set, loader will look for files named exactly "<label>.png" inside the dir.
+GT_MASKS_DIR        = None  # e.g., "chexlocalize_masks/<image_id>/" with files like 'Edema.png'
+CHEXSEG_MASKS_DIR   = None  # e.g., "chexseg_preds/<image_id>/" with files like 'Edema.png'
+POINTS_MAP_JSON     = None  # JSON: {"Edema":[x,y], "Consolidation":[x,y], ...}
+
+# Legacy single targets (fallbacks if maps/dirs not provided)
+GT_MASK_PATH_SINGLE   = None   # single GT mask (not label-specific)
+POINT_XY_SINGLE       = None   # single point (not label-specific)
+CHEXSEG_MASK_SINGLE   = None   # single CheXseg mask (not label-specific)
+
+# Visualization / evaluation knobs
+ALPHA       = 0.45   # overlay strength for red CAM
+BBOX_THR    = 0.6    # weak bbox threshold on normalized CAM
+IMG_SIZE    = 224    # model input size
+CAM_BIN_THR = 0.5    # threshold to binarize CAM (for Dice/IoU)
 # ===================================================
 
-ALPHA = 0.45     # overlay strength for red CAM
-BBOX_THR = 0.6   # weak bbox threshold on normalized CAM
-IMG_SIZE = 224   # model input size
 
 def load_model():
     model = xrv.models.DenseNet(weights="densenet121-res224-chex").eval()
@@ -114,7 +129,26 @@ def pointing_game(cam01, point_xy, mask_bool=None):
         hit_mask = int(mask_bool[yy, xx])
     return hit_point, hit_mask
 
+def sanitize_label(lbl: str) -> str:
+    return "".join(c if c.isalnum() or c in ("-","_") else "_" for c in lbl)
+
+def mask_for_label(dir_path, label, target_hw):
+    if dir_path is None: return None
+    candidate = os.path.join(dir_path, f"{label}.png")
+    if not os.path.exists(candidate):
+        return None
+    return load_mask_bool(candidate, target_hw)
+
+def point_for_label(points_map, label):
+    if points_map is None: return None
+    v = points_map.get(label)
+    if v is None: return None
+    if isinstance(v, (list, tuple)) and len(v)==2:
+        return (int(v[0]), int(v[1]))
+    return None
+
 def main():
+    torch.set_grad_enabled(True)  # ensure gradients are on
     os.makedirs(OUT_DIR, exist_ok=True)
     assert os.path.exists(IMG_PATH), f"Image not found: {IMG_PATH}"
 
@@ -123,86 +157,127 @@ def main():
     H0, W0 = img0.height, img0.width
     base_rgb = Image.merge("RGB", (img0, img0, img0))
     model = load_model()
-    labels = model.pathologies
+    labels = list(model.pathologies)
+    num_labels = len(labels)
+
+    # Optional per-label points map
+    points_map = None
+    if POINTS_MAP_JSON and os.path.exists(POINTS_MAP_JSON):
+        with open(POINTS_MAP_JSON, "r") as f:
+            points_map = json.load(f)
 
     # Prepare CAM extractor BEFORE forward
     target_layer = last_conv_layer(model)
     cam_extractor = GradCAM(model, target_layer=target_layer)
 
-    # Forward once
+    # Forward ONCE to build the autograd graph
     x = preprocess_224(img0)     # (1,1,224,224)
     logits = model(x)            # (1, num_labels)
     probs = torch.sigmoid(logits)[0].detach().cpu().numpy()
 
-    # Choose class index
-    if LABEL and LABEL in labels:
-        cls_idx = int(labels.index(LABEL))
-        chosen_label = LABEL
-    else:
-        cls_idx = int(np.argmax(probs))
-        chosen_label = labels[cls_idx]
+    # Preload any legacy single targets (resized)
+    gt_mask_single    = load_mask_bool(GT_MASK_PATH_SINGLE, target_hw=(H0, W0)) if GT_MASK_PATH_SINGLE else None
+    chexseg_single    = load_mask_bool(CHEXSEG_MASK_SINGLE,  target_hw=(H0, W0)) if CHEXSEG_MASK_SINGLE else None
+    point_xy_single   = POINT_XY_SINGLE
 
-    score_prob = float(probs[cls_idx])
+    all_metrics = []
 
-    # CAM for chosen class (single class → no retain_graph needed)
-    cams = cam_extractor(class_idx=int(cls_idx), scores=logits)
-    cam_small = cams[-1].squeeze().detach().cpu().numpy()
-    cam01 = resize_to(cam_small, (H0, W0), is_mask=False)   # normalized [0,1] at original size
+    for cls_idx, label in enumerate(labels):
+        label_safe = sanitize_label(label)
+        score_prob = float(probs[cls_idx])
 
-    # Save CAM overlay + weak bbox
-    out_cam_png = os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{chosen_label}.cam.png")
-    vis = overlay_red(base_rgb, cam01, text=f"{chosen_label}: {score_prob:.3f}")
-    bb = weak_bbox(cam01, BBOX_THR)
-    if bb is not None:
-        draw = ImageDraw.Draw(vis); draw.rectangle(bb, outline="red", width=3)
-    vis.save(out_cam_png)
+        # Keep the autograd graph for all but the last class
+        retain = (cls_idx < num_labels - 1)
 
-    # Evaluate vs CheXlocalize GT mask/point (if provided)
-    gt_mask = load_mask_bool(GT_MASK_PATH, target_hw=(H0, W0)) if GT_MASK_PATH else None
-    cam_bin = (cam01 >= 0.5)  # simple threshold for a binary mask
-    dice_cam, iou_cam = dice_iou(cam_bin, gt_mask)
-    hit_point, hit_in_mask = pointing_game(cam01, POINT_XY, gt_mask)
+        # (optional) avoid grad accumulation on params
+        model.zero_grad(set_to_none=True)
 
-    # Optional: evaluate CheXseg predicted mask (if provided)
-    chexseg_mask = load_mask_bool(CHEXSEG_MASK_PATH, target_hw=(H0, W0)) if CHEXSEG_MASK_PATH else None
-    chexseg_dice, chexseg_iou = dice_iou(chexseg_mask, gt_mask) if (chexseg_mask is not None and gt_mask is not None) else (None, None)
+        # Grad-CAM for this class (retain_graph fix)
+        cams = cam_extractor(
+            class_idx=int(cls_idx),
+            scores=logits,
+            retain_graph=retain
+        )
+        cam_small = cams[-1].squeeze().detach().cpu().numpy()
+        cam01 = resize_to(cam_small, (H0, W0), is_mask=False)   # normalized [0,1] at original size
 
-    # Optional: save overlays for GT and CheXseg masks
-    if gt_mask is not None:
-        m = np.where(gt_mask, 160, 0).astype(np.uint8)
-        base = np.array(base_rgb).astype(np.float32)
-        heat = np.zeros_like(base); heat[...,1] = m               # green = GT
-        blended = (0.35*heat + 0.65*base).clip(0,255).astype(np.uint8)
-        Image.fromarray(blended).save(os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{chosen_label}.gtmask.png"))
-    if chexseg_mask is not None:
-        m = np.where(chexseg_mask, 160, 0).astype(np.uint8)
-        base = np.array(base_rgb).astype(np.float32)
-        heat = np.zeros_like(base); heat[...,2] = m               # blue = CheXseg pred
-        blended = (0.35*heat + 0.65*base).clip(0,255).astype(np.uint8)
-        Image.fromarray(blended).save(os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{chosen_label}.chexseg.png"))
+        # Save CAM overlay + weak bbox
+        out_cam_png = os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{label_safe}.cam.png")
+        vis = overlay_red(base_rgb, cam01, text=f"{label}: {score_prob:.3f}")
+        bb = weak_bbox(cam01, BBOX_THR)
+        if bb is not None:
+            draw = ImageDraw.Draw(vis); draw.rectangle(bb, outline="red", width=3)
+        vis.save(out_cam_png)
 
-    # Save metrics
-    metrics = {
-        "image": IMG_PATH,
-        "label": chosen_label,
-        "probability": score_prob,
-        "cam_png": out_cam_png,
-        "dice_cam_vs_gt": dice_cam,
-        "iou_cam_vs_gt": iou_cam,
-        "point_hit_exact": hit_point,
-        "point_hit_in_gt_mask": hit_in_mask,
-        "chexseg_dice_vs_gt": chexseg_dice,
-        "chexseg_iou_vs_gt": chexseg_iou,
-    }
-    with open(os.path.join(OUT_DIR, "metrics_single.json"), "w") as f:
-        json.dump(metrics, f, indent=2)
+        # Resolve per-label GT / CheXseg / point (fall back to single)
+        gt_mask = mask_for_label(GT_MASKS_DIR, label, (H0, W0)) or gt_mask_single
+        chexseg_mask = mask_for_label(CHEXSEG_MASKS_DIR, label, (H0, W0)) or chexseg_single
+        p_xy = point_for_label(points_map, label) or point_xy_single
 
-    print("Saved:")
-    print(" ", out_cam_png)
-    if GT_MASK_PATH: print(" ", os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{chosen_label}.gtmask.png"))
-    if CHEXSEG_MASK_PATH: print(" ", os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{chosen_label}.chexseg.png"))
-    print(" ", os.path.join(OUT_DIR, "metrics_single.json"))
-    print("\nMetrics:", json.dumps(metrics, indent=2))
+        # Evaluate CAM vs GT
+        cam_bin = (cam01 >= CAM_BIN_THR)
+        dice_cam, iou_cam = dice_iou(cam_bin, gt_mask)
+
+        # Pointing game
+        hit_point, hit_in_mask = pointing_game(cam01, p_xy, gt_mask)
+
+        # CheXseg vs GT (optional)
+        chexseg_dice, chexseg_iou = (None, None)
+        if (chexseg_mask is not None) and (gt_mask is not None):
+            chexseg_dice, chexseg_iou = dice_iou(chexseg_mask, gt_mask)
+
+        # Optional: save overlays for GT (green) and CheXseg (blue)
+        if gt_mask is not None:
+            m = np.where(gt_mask, 160, 0).astype(np.uint8)
+            base = np.array(base_rgb).astype(np.float32)
+            heat = np.zeros_like(base); heat[...,1] = m               # green = GT
+            blended = (0.35*heat + 0.65*base).clip(0,255).astype(np.uint8)
+            Image.fromarray(blended).save(os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{label_safe}.gtmask.png"))
+        if chexseg_mask is not None:
+            m = np.where(chexseg_mask, 160, 0).astype(np.uint8)
+            base = np.array(base_rgb).astype(np.float32)
+            heat = np.zeros_like(base); heat[...,2] = m               # blue = CheXseg pred
+            blended = (0.35*heat + 0.65*base).clip(0,255).astype(np.uint8)
+            Image.fromarray(blended).save(os.path.join(OUT_DIR, f"{os.path.basename(IMG_PATH)}.__{label_safe}.chexseg.png"))
+
+        # Collect metrics
+        all_metrics.append({
+            "image": IMG_PATH,
+            "label": label,
+            "probability": score_prob,
+            "cam_png": out_cam_png,
+            "dice_cam_vs_gt": dice_cam,
+            "iou_cam_vs_gt": iou_cam,
+            "point_hit_exact": hit_point,
+            "point_hit_in_gt_mask": hit_in_mask,
+            "chexseg_dice_vs_gt": chexseg_dice,
+            "chexseg_iou_vs_gt": chexseg_iou,
+        })
+
+    # Save all metrics
+    with open(os.path.join(OUT_DIR, "metrics_all.json"), "w") as f:
+        json.dump(all_metrics, f, indent=2)
+
+    # Also a light CSV for quick scanning
+    csv_path = os.path.join(OUT_DIR, "metrics_all.csv")
+    cols = ["image","label","probability","cam_png","dice_cam_vs_gt","iou_cam_vs_gt",
+            "point_hit_exact","point_hit_in_gt_mask","chexseg_dice_vs_gt","chexseg_iou_vs_gt"]
+    with open(csv_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for row in all_metrics:
+            w.writerow({k: row.get(k, None) for k in cols})
+
+    # Pretty print top few by probability
+    topk = sorted(all_metrics, key=lambda d: d["probability"], reverse=True)[:5]
+    print("Top-5 labels by probability:")
+    for r in topk:
+        print(f"  {r['label']:>20s} : {r['probability']:.3f}  -> {os.path.basename(r['cam_png'])}")
+
+    print("\nSaved outputs in:", os.path.abspath(OUT_DIR))
+    print("  - PNG overlays: one per label")
+    print("  - metrics_all.json")
+    print("  - metrics_all.csv")
 
 
 if __name__ == "__main__":
